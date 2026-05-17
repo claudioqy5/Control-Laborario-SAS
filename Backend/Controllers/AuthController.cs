@@ -12,12 +12,14 @@ namespace ControlLaboratorio.API.Controllers
     {
         private readonly ApplicationDbContext _context;
 
-
         public AuthController(ApplicationDbContext context)
         {
             _context = context;
         }
 
+        // -------------------------------------------------------
+        //  LOGIN DE ALUMNOS (para el Agent en las PCs)
+        // -------------------------------------------------------
         [HttpPost("login")]
         public async Task<IActionResult> Login([FromBody] LoginRequest request)
         {
@@ -25,40 +27,29 @@ namespace ControlLaboratorio.API.Controllers
                 .FirstOrDefaultAsync(a => a.CodigoUniversitario == request.CodigoUniversitario && a.DNI == request.DNI);
 
             if (alumno == null)
-            {
                 return Unauthorized(new { message = "Credenciales incorrectas." });
-            }
 
             if (!alumno.Estado)
-            {
                 return Unauthorized(new { message = "El alumno se encuentra inactivo." });
-            }
 
             var equipo = await _context.Equipos
                 .FirstOrDefaultAsync(e => e.NombreRed == request.NombreRed);
 
             if (equipo == null)
             {
-                // Si el equipo no existe, lo registramos (opcional, dependiendo de la política)
                 equipo = new Equipo { NombreRed = request.NombreRed, Ubicacion = "Laboratorio Central", Estado = true };
                 _context.Equipos.Add(equipo);
                 await _context.SaveChangesAsync();
             }
 
             if (!equipo.Estado)
-            {
                 return BadRequest(new { message = "Este equipo está fuera de servicio." });
-            }
 
-            // Verificar si ya tiene una sesión activa en este equipo (para evitar duplicados)
             var sesionActiva = await _context.Sesiones
                 .FirstOrDefaultAsync(s => s.EquipoID == equipo.EquipoID && s.HoraFin == null);
 
             if (sesionActiva != null)
-            {
-                // Podríamos cerrarla o simplemente no permitir el login
                 return BadRequest(new { message = "El equipo ya tiene una sesión activa." });
-            }
 
             var nuevaSesion = new Sesion
             {
@@ -66,7 +57,7 @@ namespace ControlLaboratorio.API.Controllers
                 EquipoID = equipo.EquipoID,
                 Fecha = DateTime.Now.Date,
                 HoraInicio = DateTime.Now,
-                HoraLimite = DateTime.Now.AddHours(3) // 3 horas por defecto
+                HoraLimite = DateTime.Now.AddHours(3)
             };
 
             _context.Sesiones.Add(nuevaSesion);
@@ -84,6 +75,9 @@ namespace ControlLaboratorio.API.Controllers
             });
         }
 
+        // -------------------------------------------------------
+        //  LOGOUT DE ALUMNOS
+        // -------------------------------------------------------
         [HttpPost("logout")]
         public async Task<IActionResult> Logout([FromBody] LogoutRequest request)
         {
@@ -92,41 +86,49 @@ namespace ControlLaboratorio.API.Controllers
                 .FirstOrDefaultAsync(s => s.SesionID == request.SesionId);
 
             if (sesion == null)
-            {
                 return NotFound(new { message = "Sesión no encontrada." });
-            }
 
             sesion.HoraFin = DateTime.Now;
 
-            // Desactivar al alumno automáticamente al finalizar su sesión
             if (sesion.Alumno != null)
-            {
                 sesion.Alumno.Estado = false;
-            }
 
             await _context.SaveChangesAsync();
-
             return Ok(new { message = "Sesión finalizada y alumno desactivado correctamente." });
         }
 
+        // -------------------------------------------------------
+        //  LOGIN DE ADMINISTRADORES (para el Panel Web)
+        // -------------------------------------------------------
         [HttpPost("admin-login")]
-        public IActionResult AdminLogin([FromBody] AdminLoginRequest request)
+        public async Task<IActionResult> AdminLogin([FromBody] AdminLoginRequest request)
         {
-            // Credenciales de administrador fijas (puedes cambiarlas aquí)
-            if (request.Username == "admin" && request.Password == "admin123")
-            {
-                return Ok(new { token = "fake-jwt-token-for-now", message = "Bienvenido Administrador" });
-            }
+            var hash = ApplicationDbContext.HashPassword(request.Password);
+            var user = await _context.AdminUsers
+                .FirstOrDefaultAsync(u => u.Username == request.Username && u.PasswordHash == hash && u.Activo);
 
-            return Unauthorized(new { message = "Usuario o contraseña incorrectos." });
+            if (user == null)
+                return Unauthorized(new { message = "Usuario o contraseña incorrectos." });
+
+            return Ok(new
+            {
+                token = $"bve-token-{user.AdminUserID}-{user.Rol}",
+                message = $"Bienvenido, {user.NombreCompleto}",
+                rol = user.Rol,
+                nombreCompleto = user.NombreCompleto,
+                adminUserId = user.AdminUserID,
+                laboratorioId = user.LaboratorioID  // null para superadmin
+            });
         }
 
+        // -------------------------------------------------------
+        //  SESSION STATUS & LIMIT
+        // -------------------------------------------------------
         [HttpGet("session-status/{sesionId}")]
         public async Task<IActionResult> GetSessionStatus(int sesionId)
         {
             var sesion = await _context.Sesiones.FindAsync(sesionId);
             if (sesion == null) return NotFound();
-            
             return Ok(new { horaLimite = sesion.HoraLimite, isFinished = sesion.HoraFin != null });
         }
 
@@ -142,6 +144,10 @@ namespace ControlLaboratorio.API.Controllers
             return Ok(new { message = "Tiempo actualizado.", horaLimite = sesion.HoraLimite });
         }
 
+        // -------------------------------------------------------
+        //  COMANDOS REMOTOS (UNLOCK, SHUTDOWN, RESTART, LOCK)
+        //  El Agent hace polling a check-remote-command
+        // -------------------------------------------------------
         private static readonly Dictionary<string, int> PendingUnlocks = new Dictionary<string, int>();
 
         [HttpPost("trigger-remote-unlock/{nombreRed}")]
@@ -150,32 +156,30 @@ namespace ControlLaboratorio.API.Controllers
             var equipo = await _context.Equipos.FirstOrDefaultAsync(e => e.NombreRed == nombreRed);
             if (equipo == null) return NotFound(new { message = "Equipo no encontrado." });
 
-            // Buscar o crear el alumno Administrador para el registro
             var admin = await _context.Alumnos.FirstOrDefaultAsync(a => a.CodigoUniversitario == "ADMIN");
             if (admin == null)
             {
-                admin = new Alumno 
-                { 
-                    CodigoUniversitario = "ADMIN", 
-                    DNI = "00000000", 
-                    Nombres = "ADMINISTRADOR", 
+                admin = new Alumno
+                {
+                    CodigoUniversitario = "ADMIN",
+                    DNI = "00000000",
+                    Nombres = "ADMINISTRADOR",
                     ApellidoPaterno = "SISTEMA",
                     ApellidoMaterno = "BVE",
-                    Email = "admin@bve.com",
+                    CorreoInstitucional = "admin@bve.com",
                     Carrera = "SOPORTE"
                 };
                 _context.Alumnos.Add(admin);
                 await _context.SaveChangesAsync();
             }
 
-            // Crear una sesión virtual para el administrador
             var sesion = new Sesion
             {
                 AlumnoID = admin.AlumnoID,
                 EquipoID = equipo.EquipoID,
                 Fecha = DateTime.Now,
                 HoraInicio = DateTime.Now,
-                HoraLimite = DateTime.Now.AddHours(5) // 5 horas por defecto para admin
+                HoraLimite = DateTime.Now.AddHours(5)
             };
             _context.Sesiones.Add(sesion);
             await _context.SaveChangesAsync();
@@ -195,5 +199,82 @@ namespace ControlLaboratorio.API.Controllers
             }
             return Ok(new { unlock = false });
         }
+
+        /// <summary>
+        /// Envía un comando remoto a un equipo específico.
+        /// Comandos válidos: SHUTDOWN, RESTART, LOCK
+        /// </summary>
+        [HttpPost("send-command/{nombreRed}")]
+        public async Task<IActionResult> SendCommand(string nombreRed, [FromBody] RemoteCommandRequest request)
+        {
+            var validCommands = new[] { "SHUTDOWN", "RESTART", "LOCK" };
+            if (!validCommands.Contains(request.Comando?.ToUpper()))
+                return BadRequest(new { message = "Comando inválido. Use: SHUTDOWN, RESTART o LOCK." });
+
+            var equipo = await _context.Equipos.FirstOrDefaultAsync(e => e.NombreRed == nombreRed);
+            if (equipo == null) return NotFound(new { message = "Equipo no encontrado." });
+
+            equipo.ComandoPendiente = request.Comando!.ToUpper();
+            await _context.SaveChangesAsync();
+
+            return Ok(new { message = $"Comando '{request.Comando}' enviado a {nombreRed}." });
+        }
+
+        /// <summary>
+        /// Envía un comando a TODOS los equipos registrados.
+        /// </summary>
+        [HttpPost("send-command-all")]
+        public async Task<IActionResult> SendCommandAll([FromBody] RemoteCommandRequest request)
+        {
+            var validCommands = new[] { "SHUTDOWN", "RESTART", "LOCK" };
+            if (!validCommands.Contains(request.Comando?.ToUpper()))
+                return BadRequest(new { message = "Comando inválido." });
+
+            var equipos = await _context.Equipos.ToListAsync();
+            foreach (var eq in equipos)
+                eq.ComandoPendiente = request.Comando!.ToUpper();
+
+            await _context.SaveChangesAsync();
+            return Ok(new { message = $"Comando '{request.Comando}' enviado a {equipos.Count} equipos." });
+        }
+
+        /// <summary>
+        /// El Agent llama a este endpoint cada 3s para verificar si tiene comandos pendientes.
+        /// </summary>
+        [HttpGet("check-remote-command/{nombreRed}")]
+        public async Task<IActionResult> CheckRemoteCommand(string nombreRed)
+        {
+            var equipo = await _context.Equipos.FirstOrDefaultAsync(e => e.NombreRed == nombreRed);
+            if (equipo == null) return Ok(new { hasCommand = false });
+
+            if (string.IsNullOrEmpty(equipo.ComandoPendiente))
+                return Ok(new { hasCommand = false });
+
+            var comando = equipo.ComandoPendiente;
+
+            // Si el comando es LOCK, también cerramos la sesión activa
+            if (comando == "LOCK")
+            {
+                var sesionActiva = await _context.Sesiones
+                    .FirstOrDefaultAsync(s => s.EquipoID == equipo.EquipoID && s.HoraFin == null);
+                if (sesionActiva != null)
+                {
+                    sesionActiva.HoraFin = DateTime.Now;
+                    if (sesionActiva.Alumno != null)
+                        sesionActiva.Alumno.Estado = false;
+                }
+            }
+
+            // Limpiar el comando después de enviarlo
+            equipo.ComandoPendiente = null;
+            await _context.SaveChangesAsync();
+
+            return Ok(new { hasCommand = true, comando });
+        }
+    }
+
+    public class RemoteCommandRequest
+    {
+        public string? Comando { get; set; }
     }
 }

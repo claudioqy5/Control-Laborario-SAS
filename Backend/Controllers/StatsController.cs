@@ -53,9 +53,15 @@ namespace ControlLaboratorio.API.Controllers
         }
 
         [HttpGet("map")]
-        public async Task<IActionResult> GetLaboratoryMap()
+        public async Task<IActionResult> GetLaboratoryMap([FromQuery] int? laboratorioId)
         {
-            var equipos = await _context.Equipos
+            var query = _context.Equipos.AsQueryable();
+
+            // Si se especifica laboratorioId, filtrar. Si no (superadmin), traer todos.
+            if (laboratorioId.HasValue)
+                query = query.Where(e => e.LaboratorioID == laboratorioId.Value);
+
+            var equipos = await query
                 .OrderBy(e => e.NombreRed)
                 .Select(e => new
                 {
@@ -64,6 +70,7 @@ namespace ControlLaboratorio.API.Controllers
                     e.Ubicacion,
                     e.Estado,
                     e.PosicionMapa,
+                    e.LaboratorioID,
                     SesionActiva = _context.Sesiones
                         .Where(s => s.EquipoID == e.EquipoID && s.HoraFin == null)
                         .Select(s => new
@@ -150,22 +157,29 @@ namespace ControlLaboratorio.API.Controllers
         [HttpPost("assign-map-slot")]
         public async Task<IActionResult> AssignMapSlot([FromBody] AssignMapSlotRequest request)
         {
-            if (request.Password != "admin12345")
-            {
+            // Validar contraseña contra la BD
+            var hash = Data.ApplicationDbContext.HashPassword(request.Password);
+            var adminValido = await _context.AdminUsers
+                .AnyAsync(u => u.PasswordHash == hash && u.Activo);
+
+            if (!adminValido)
                 return Unauthorized(new { message = "Contraseña de administrador incorrecta." });
-            }
+
+            // EquipoID = -1 es solo para validar contraseña (lo usan los comandos masivos)
+            if (request.EquipoID == -1)
+                return Ok(new { message = "Contraseña válida." });
 
             var equipo = await _context.Equipos.FindAsync(request.EquipoID);
             if (equipo == null) return NotFound(new { message = "Equipo no encontrado" });
 
-            // Remove this slot from any other PC to prevent duplicates
+            // Evitar duplicados en la misma posición dentro del mismo laboratorio
             if (request.PosicionMapa != null)
             {
-                var existing = await _context.Equipos.FirstOrDefaultAsync(e => e.PosicionMapa == request.PosicionMapa);
-                if (existing != null && existing.EquipoID != equipo.EquipoID)
-                {
-                    existing.PosicionMapa = null;
-                }
+                var existing = await _context.Equipos.FirstOrDefaultAsync(
+                    e => e.PosicionMapa == request.PosicionMapa
+                      && e.LaboratorioID == equipo.LaboratorioID
+                      && e.EquipoID != equipo.EquipoID);
+                if (existing != null) existing.PosicionMapa = null;
             }
 
             equipo.PosicionMapa = request.PosicionMapa;

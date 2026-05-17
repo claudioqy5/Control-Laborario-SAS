@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
 
 namespace ControlLaboratorio.API.Models
 {
@@ -17,6 +18,15 @@ namespace ControlLaboratorio.API.Models
         public bool Estado { get; set; } = true;
 
         public int? PosicionMapa { get; set; }
+
+        [StringLength(20)]
+        public string? ComandoPendiente { get; set; }
+
+        // Relación con Laboratorio
+        public int? LaboratorioID { get; set; }
+
+        [ForeignKey("LaboratorioID")]
+        public Laboratorio? Laboratorio { get; set; }
 
         public ICollection<Sesion> Sesiones { get; set; } = new List<Sesion>();
     }

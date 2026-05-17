@@ -3,241 +3,254 @@ import { ref, onMounted, onUnmounted, computed } from 'vue'
 import axios from 'axios'
 import { API_BASE_URL } from '../config'
 
+const props = defineProps({ laboratorioId: { type: Number, default: null } })
 const equipos = ref([])
+const mapaConfig = ref(null) // { mapaID, nombre, filas, columnas, layoutJson }
+const layoutSlots = computed(() => {
+  if (!mapaConfig.value) return []
+  try { return JSON.parse(mapaConfig.value.layoutJson) } catch { return [] }
+})
+const totalSlots = computed(() =>
+  mapaConfig.value ? mapaConfig.value.filas * mapaConfig.value.columnas : 0
+)
+
 const selectedPC = ref(null)
 const currentTime = ref(new Date().toLocaleTimeString())
 const newTimeLimit = ref('')
 let intervalId = null
 let clockIntervalId = null
 
-const getEquipoAtSlot = (index) => {
-  return equipos.value.find(e => e.posicionMapa === index)
+const getEquipoAtSlot = (slotIndex) => equipos.value.find(e => e.posicionMapa === slotIndex)
+const unassignedEquipos = computed(() => equipos.value.filter(e => e.posicionMapa == null))
+const isSlotActivo = (slotIndex) => {
+  if (!layoutSlots.value.length) return true
+  const slot = layoutSlots.value.find(s => s.slot === slotIndex)
+  return slot ? slot.tipo === 'equipo' : false
 }
-
-const unassignedEquipos = computed(() => {
-  return equipos.value.filter(e => e.posicionMapa == null)
-})
 
 const assignModalOpen = ref(false)
 const selectedSlotIndex = ref(-1)
+const openAssignModal = (index) => { selectedSlotIndex.value = index; assignModalOpen.value = true }
 
-const openAssignModal = (index) => {
-  selectedSlotIndex.value = index
-  assignModalOpen.value = true
-}
-
+// Modal de contraseña
 const passwordPromptOpen = ref(false)
 const passwordInput = ref('')
 const pendingAction = ref(null)
 const pendingEquipoId = ref(null)
+const pendingNombreRed = ref(null)
+
+const passwordActionLabel = computed(() => {
+  const labels = {
+    'assign': 'Asignar posición en el mapa',
+    'unassign': 'Desvincular equipo del mapa',
+    'shutdown': `Apagar ${pendingNombreRed.value}`,
+    'restart': `Reiniciar ${pendingNombreRed.value}`,
+    'lock': `Bloquear ${pendingNombreRed.value}`,
+    'shutdown-all': '⚠️ Apagar TODAS las computadoras',
+    'restart-all': '⚠️ Reiniciar TODAS las computadoras',
+  }
+  return labels[pendingAction.value] || 'Confirmar acción'
+})
 
 const requestAssignEquipo = (equipoId) => {
-  pendingAction.value = 'assign'
-  pendingEquipoId.value = equipoId
-  passwordInput.value = ''
-  passwordPromptOpen.value = true
+  pendingAction.value = 'assign'; pendingEquipoId.value = equipoId
+  passwordInput.value = ''; passwordPromptOpen.value = true
 }
-
 const requestUnassignEquipo = (equipoId) => {
-  if (!confirm("¿Seguro que deseas desvincular este equipo de esta posición?")) return
-  pendingAction.value = 'unassign'
-  pendingEquipoId.value = equipoId
-  passwordInput.value = ''
-  passwordPromptOpen.value = true
+  if (!confirm("¿Seguro que deseas desvincular este equipo?")) return
+  pendingAction.value = 'unassign'; pendingEquipoId.value = equipoId
+  passwordInput.value = ''; passwordPromptOpen.value = true
+}
+const requestRemoteCommand = (nombreRed, cmd) => {
+  pendingAction.value = cmd; pendingNombreRed.value = nombreRed
+  pendingEquipoId.value = null; passwordInput.value = ''; passwordPromptOpen.value = true
+}
+const requestCommandAll = (cmd) => {
+  pendingAction.value = `${cmd}-all`; pendingNombreRed.value = null
+  pendingEquipoId.value = null; passwordInput.value = ''; passwordPromptOpen.value = true
 }
 
 const submitPassword = async () => {
-  if (!passwordInput.value) {
-    alert("Ingresa una contraseña.")
-    return
-  }
-
-  const payload = {
-    equipoId: pendingEquipoId.value,
-    posicionMapa: pendingAction.value === 'assign' ? selectedSlotIndex.value : null,
-    password: passwordInput.value
-  }
-
+  if (!passwordInput.value) { alert("Ingresa una contraseña."); return }
   try {
-    await axios.post(`${API_BASE_URL}/api/stats/assign-map-slot`, payload)
-    
-    passwordPromptOpen.value = false
-    if (pendingAction.value === 'assign') {
-      assignModalOpen.value = false
+    if (pendingAction.value === 'assign' || pendingAction.value === 'unassign') {
+      await axios.post(`${API_BASE_URL}/api/stats/assign-map-slot`, {
+        equipoId: pendingEquipoId.value,
+        posicionMapa: pendingAction.value === 'assign' ? selectedSlotIndex.value : null,
+        password: passwordInput.value
+      })
+      passwordPromptOpen.value = false
+      if (pendingAction.value === 'assign') assignModalOpen.value = false
+      else selectedPC.value = null
+    } else if (pendingAction.value.endsWith('-all')) {
+      const cmd = pendingAction.value.replace('-all', '').toUpperCase()
+      await axios.post(`${API_BASE_URL}/api/stats/assign-map-slot`, { equipoId: -1, posicionMapa: null, password: passwordInput.value })
+        .catch(e => { if (e.response?.status === 401) throw e })
+      const res = await axios.post(`${API_BASE_URL}/api/auth/send-command-all`, { comando: cmd })
+      passwordPromptOpen.value = false
+      alert(res.data.message)
     } else {
-      selectedPC.value = null
+      const cmd = pendingAction.value.toUpperCase()
+      await axios.post(`${API_BASE_URL}/api/stats/assign-map-slot`, { equipoId: -1, posicionMapa: null, password: passwordInput.value })
+        .catch(e => { if (e.response?.status === 401) throw e })
+      await axios.post(`${API_BASE_URL}/api/auth/send-command/${pendingNombreRed.value}`, { comando: cmd })
+      passwordPromptOpen.value = false; selectedPC.value = null
+      alert(`Comando '${cmd}' enviado. Se ejecutará en 3 segundos.`)
     }
     fetchMap()
-    
   } catch (error) {
-    if (error.response && error.response.status === 401) {
-      alert("Contraseña incorrecta. Acción denegada.")
-    } else {
-      console.error("Error asignando/desvinculando equipo:", error)
-      alert("Ocurrió un error al intentar modificar el mapa.")
-    }
+    if (error.response?.status === 401) alert("Contraseña incorrecta. Acción denegada.")
+    else { alert("Error al ejecutar la acción."); console.error(error) }
   }
 }
-
-// Mapeo exacto de posiciones según la imagen (11 columnas x 8 filas)
-const layoutPositions = [
-  [1,1],[1,2],[1,3],[1,4],[1,5],[1,6],[1,7],[1,8],[1,9],[1,10],[1,11], // Fila 1
-  [2,1],                                                      [2,11], // Fila 2
-  [3,1],                                                      [3,11], // Fila 3
-  [4,1],       [4,3],[4,4],[4,5],[4,6],[4,7],[4,8],[4,9],       [4,11], // Fila 4 (Removido [4,10])
-  [5,1],       [5,3],[5,4],[5,5],[5,6],[5,7],[5,8],[5,9],       [5,11], // Fila 5 (Removido [5,10])
-  [6,11],                                                             // Fila 6
-  [8,1],                                                      [8,11]  // Fila 8
-]
 
 const fetchMap = async () => {
   try {
-    const res = await axios.get(`${API_BASE_URL}/api/stats/map`)
+    const params = props.laboratorioId ? `?laboratorioId=${props.laboratorioId}` : ''
+    const res = await axios.get(`${API_BASE_URL}/api/stats/map${params}`)
     equipos.value = res.data
-  } catch (error) {
-    console.error("Error fetching map:", error)
-  }
+  } catch (error) { console.error("Error fetching map:", error) }
+}
+
+const fetchMapaConfig = async () => {
+  if (!props.laboratorioId) { mapaConfig.value = null; return }
+  try {
+    const res = await axios.get(`${API_BASE_URL}/api/mapas/by-laboratorio/${props.laboratorioId}`)
+    mapaConfig.value = res.data
+  } catch { mapaConfig.value = null }
 }
 
 onMounted(() => {
+  fetchMapaConfig()
   fetchMap()
-  intervalId = setInterval(fetchMap, 5000) // Fast refresh for map
+  intervalId = setInterval(fetchMap, 5000)
   clockIntervalId = setInterval(() => {
-    currentTime.value = new Date().toLocaleTimeString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: true
-    })
+    currentTime.value = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true })
   }, 1000)
 })
 
 const formatTime = (isoString) => {
   if (!isoString) return ''
-  return new Date(isoString).toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  })
+  return new Date(isoString).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })
 }
-
-// Convert Date to HH:MM format for the input
 const getLocalTimeFormat = (isoString) => {
   if (!isoString) return ''
-  const d = new Date(isoString)
-  return d.toTimeString().slice(0, 8) // "HH:MM:SS"
+  return new Date(isoString).toTimeString().slice(0, 8)
 }
 
 const openDetails = (pc) => {
   selectedPC.value = pc
-  if (pc.sesionActiva && pc.sesionActiva.horaLimite) {
-    newTimeLimit.value = getLocalTimeFormat(pc.sesionActiva.horaLimite)
-  }
+  if (pc.sesionActiva?.horaLimite) newTimeLimit.value = getLocalTimeFormat(pc.sesionActiva.horaLimite)
 }
 
 const updateSessionLimit = async () => {
   if (!selectedPC.value?.sesionActiva || !newTimeLimit.value) return
-  
   try {
-    const [hours, minutes, seconds] = newTimeLimit.value.split(':')
-    const limitDate = new Date()
-    limitDate.setHours(parseInt(hours, 10))
-    limitDate.setMinutes(parseInt(minutes, 10))
-    limitDate.setSeconds(seconds ? parseInt(seconds, 10) : 0)
-
-    // Formatear como fecha local CON OFFSET DE LIMA (-05:00) para evitar desfaces
-    const localISO = limitDate.getFullYear() + '-' + 
-      String(limitDate.getMonth() + 1).padStart(2, '0') + '-' + 
-      String(limitDate.getDate()).padStart(2, '0') + 'T' + 
-      String(limitDate.getHours()).padStart(2, '0') + ':' + 
-      String(limitDate.getMinutes()).padStart(2, '0') + ':' + 
-      String(limitDate.getSeconds()).padStart(2, '0') + '-05:00';
-
-    const res = await axios.post(`${API_BASE_URL}/api/auth/set-limit`, {
-      sesionId: selectedPC.value.sesionActiva.sesionID,
-      nuevaHoraLimite: localISO
-    })
-    
+    const [h, m, s] = newTimeLimit.value.split(':')
+    const d = new Date()
+    d.setHours(parseInt(h)); d.setMinutes(parseInt(m)); d.setSeconds(s ? parseInt(s) : 0)
+    const localISO = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}T${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}-05:00`
+    const res = await axios.post(`${API_BASE_URL}/api/auth/set-limit`, { sesionId: selectedPC.value.sesionActiva.sesionID, nuevaHoraLimite: localISO })
     selectedPC.value.sesionActiva.horaLimite = res.data.horaLimite
-    alert("Hora límite actualizada correctamente.")
-    fetchMap()
-  } catch (error) {
-    console.error("Error setting session limit", error)
-    alert("No se pudo actualizar el tiempo.")
-  }
+    alert("Hora límite actualizada."); fetchMap()
+  } catch { alert("No se pudo actualizar el tiempo.") }
 }
 
 const forceLogout = async () => {
   if (!selectedPC.value?.sesionActiva) return
-  if (!confirm("¿Estás seguro de bloquear esta PC inmediatamente?")) return
-
+  if (!confirm("¿Bloquear esta PC inmediatamente?")) return
   try {
-    await axios.post(`${API_BASE_URL}/api/auth/logout`, {
-      sesionId: selectedPC.value.sesionActiva.sesionID
-    })
-    selectedPC.value = null
-    fetchMap()
-  } catch (error) {
-    console.error("Error forcing logout", error)
-  }
+    await axios.post(`${API_BASE_URL}/api/auth/logout`, { sesionId: selectedPC.value.sesionActiva.sesionID })
+    selectedPC.value = null; fetchMap()
+  } catch (error) { console.error(error) }
 }
 
 const triggerRemoteUnlock = async () => {
   if (!selectedPC.value) return
   try {
     await axios.post(`${API_BASE_URL}/api/auth/trigger-remote-unlock/${selectedPC.value.nombreRed}`)
-    alert("Se envió la orden de desbloqueo de emergencia al equipo.")
-    selectedPC.value = null
-    fetchMap()
-  } catch (error) {
-    console.error("Error triggering remote unlock", error)
-  }
+    alert("Orden de desbloqueo enviada."); selectedPC.value = null; fetchMap()
+  } catch (error) { console.error(error) }
 }
 
-onUnmounted(() => {
-  if (intervalId) clearInterval(intervalId)
-  if (clockIntervalId) clearInterval(clockIntervalId)
-})
+onUnmounted(() => { if (intervalId) clearInterval(intervalId); if (clockIntervalId) clearInterval(clockIntervalId) })
 </script>
+
 
 <template>
   <div class="card">
-    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e2e8f0; padding-bottom: 15px; margin-bottom: 15px;">
-      <h2 style="color: rgb(17, 24, 39);">Computadoras de Laboratorio</h2>
-      <div style="background: #f0fdfa; padding: 10px 20px; border-radius: 8px; border: 1px solid #99f6e4;">
-        <span style="color: #64748b; font-size: 0.85rem; margin-right: 10px;">HORA ACTUAL:</span>
-        <span style="color: #0f766e; font-size: 1.2rem; font-weight: bold; font-family: Consolas;">{{ currentTime }}</span>
+    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e2e8f0; padding-bottom: 15px; margin-bottom: 15px; gap: 12px; flex-wrap: wrap;">
+      <h2 style="color: rgb(17, 24, 39); margin: 0;">Computadoras de Laboratorio</h2>
+      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <button class="btn" style="background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:8px;padding:8px 14px;font-weight:700;font-size:.8rem;display:flex;align-items:center;gap:6px" @click="requestCommandAll('shutdown')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          Apagar Todo
+        </button>
+        <button class="btn" style="background:#fff7ed;color:#ea580c;border:1px solid #fed7aa;border-radius:8px;padding:8px 14px;font-weight:700;font-size:.8rem;display:flex;align-items:center;gap:6px" @click="requestCommandAll('restart')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.67"/></svg>
+          Reiniciar Todo
+        </button>
+        <div style="background: #f0fdfa; padding: 10px 20px; border-radius: 8px; border: 1px solid #99f6e4;">
+          <span style="color: #64748b; font-size: 0.85rem; margin-right: 10px;">HORA ACTUAL:</span>
+          <span style="color: #0f766e; font-size: 1.2rem; font-weight: bold; font-family: Consolas;">{{ currentTime }}</span>
+        </div>
       </div>
     </div>
     
     <div class="pc-map-container">
-      <div class="pc-grid">
-        <!-- Renderizamos cada posición del mapa -->
-        <div v-for="(pos, index) in layoutPositions" :key="index"
-             class="pc-card-wrapper"
-             :style="{ gridRow: pos[0], gridColumn: pos[1] }">
-          
-          <!-- Si existe un equipo para este índice, lo mostramos -->
-          <div v-if="getEquipoAtSlot(index)" 
-               class="pc-card" :class="{ occupied: getEquipoAtSlot(index).sesionActiva }"
-               @click="openDetails(getEquipoAtSlot(index))">
+      <!-- Sin mapa asignado -->
+      <div v-if="props.laboratorioId && !mapaConfig" style="text-align:center;padding:3rem;color:#9ca3af">
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#d1d5db" stroke-width="1.5" style="margin-bottom:1rem"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+        <p style="font-size:1rem;font-weight:600;color:#6b7280;margin:0">Sin mapa asignado</p>
+        <p style="font-size:.85rem;color:#9ca3af;margin:6px 0 0">El superadministrador debe crear y asignar un mapa a este laboratorio.</p>
+      </div>
+
+      <!-- Mapa dinámico desde BD -->
+      <div v-else-if="mapaConfig" class="pc-grid"
+           :style="{
+             gridTemplateColumns: `repeat(${mapaConfig.columnas}, 90px)`,
+             gridTemplateRows: `repeat(${mapaConfig.filas}, 110px)`
+           }">
+        <div v-for="slotIndex in totalSlots" :key="slotIndex - 1">
+          <!-- Slot activo (tipo 'equipo') -->
+          <template v-if="isSlotActivo(slotIndex - 1)">
+            <div v-if="getEquipoAtSlot(slotIndex - 1)"
+                 class="pc-card" :class="{ occupied: getEquipoAtSlot(slotIndex - 1).sesionActiva }"
+                 @click="openDetails(getEquipoAtSlot(slotIndex - 1))">
+              <div class="monitor">
+                <div class="screen">
+                  <span v-if="getEquipoAtSlot(slotIndex - 1).sesionActiva" class="user-icon">👤</span>
+                  <span v-else class="power-icon">⏻</span>
+                </div>
+                <div class="stand"></div>
+              </div>
+              <span class="pc-name">{{ getEquipoAtSlot(slotIndex - 1).nombreRed }}</span>
+            </div>
+            <div v-else class="pc-card empty-slot" @click="openAssignModal(slotIndex - 1)">
+              <div class="monitor" style="background:#f1f5f9;border:1px dashed #cbd5e1;box-shadow:none">
+                <div class="screen" style="background:transparent;border:none;font-size:1.5rem;color:#94a3b8;font-weight:200">+</div>
+                <div class="stand" style="background:#e2e8f0"></div>
+              </div>
+              <span class="pc-name" style="color:#94a3b8">Asignar</span>
+            </div>
+          </template>
+          <!-- Slot vacío (pasillo/espacio) -->
+          <div v-else style="width:90px;height:110px"></div>
+        </div>
+      </div>
+
+      <!-- Superadmin sin laboratorio: mapa legacy por slots -->
+      <div v-else class="pc-grid" style="grid-template-columns:repeat(auto-fill,90px);grid-auto-rows:110px">
+        <div v-for="eq in equipos" :key="eq.equipoID" class="pc-card-wrapper">
+          <div class="pc-card" :class="{ occupied: eq.sesionActiva }" @click="openDetails(eq)">
             <div class="monitor">
               <div class="screen">
-                <span v-if="getEquipoAtSlot(index).sesionActiva" class="user-icon">👤</span>
+                <span v-if="eq.sesionActiva" class="user-icon">👤</span>
                 <span v-else class="power-icon">⏻</span>
               </div>
               <div class="stand"></div>
             </div>
-            <span class="pc-name">{{ getEquipoAtSlot(index).nombreRed }}</span>
-          </div>
-
-          <!-- Si no hay equipo aún en DB para esta posición, mostramos un placeholder -->
-          <div v-else class="pc-card empty-slot" @click="openAssignModal(index)">
-            <div class="monitor" style="background: #f1f5f9; border: 1px dashed #cbd5e1; box-shadow: none;">
-              <div class="screen" style="background: transparent; border: none; font-size: 1.5rem; color: #94a3b8; font-weight: 200;">+</div>
-              <div class="stand" style="background: #e2e8f0;"></div>
-            </div>
-            <span class="pc-name" style="color: #94a3b8;">Asignar</span>
+            <span class="pc-name">{{ eq.nombreRed }}</span>
           </div>
         </div>
       </div>
@@ -293,8 +306,20 @@ onUnmounted(() => {
                 style="flex: 1; background: #f9fafb; color: #111827; border: 1px solid #e5e7eb; padding: 10px; border-radius: 8px; font-weight: 600; font-family: inherit;">
               <button class="btn btn-primary" style="padding: 0 20px; border-radius: 8px;" @click="updateSessionLimit">Fijar</button>
             </div>
-            
-            <button class="btn btn-danger" style="width: 100%; padding: 12px; border-radius: 8px; display: flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 4px 6px -1px rgba(225, 29, 72, 0.2);" @click="forceLogout">
+
+            <!-- Acciones remotas -->
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px;">
+              <button class="btn" style="padding:10px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:8px;font-weight:700;font-size:.8rem;display:flex;align-items:center;justify-content:center;gap:6px" @click="requestRemoteCommand(selectedPC.nombreRed, 'shutdown')">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+                Apagar
+              </button>
+              <button class="btn" style="padding:10px;background:#fff7ed;color:#ea580c;border:1px solid #fed7aa;border-radius:8px;font-weight:700;font-size:.8rem;display:flex;align-items:center;justify-content:center;gap:6px" @click="requestRemoteCommand(selectedPC.nombreRed, 'restart')">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.67"/></svg>
+                Reiniciar
+              </button>
+            </div>
+
+            <button class="btn btn-danger" style="width: 100%; padding: 12px; border-radius: 8px; display: flex; align-items: center; justify-content: center; gap: 8px;" @click="forceLogout">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
               BLOQUEAR INMEDIATAMENTE
             </button>
@@ -303,17 +328,29 @@ onUnmounted(() => {
         
         <!-- Estado Libre -->
         <div v-else>
-          <div style="background: #f8fafc; padding: 25px 15px; border-radius: 12px; text-align: center; margin-bottom: 20px; border: 1px solid #f1f5f9;">
-            <div style="background: #ffffff; width: 50px; height: 50px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 15px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
+          <div style="background: #f8fafc; padding: 20px 15px; border-radius: 12px; text-align: center; margin-bottom: 15px; border: 1px solid #f1f5f9;">
+            <div style="background: #ffffff; width: 50px; height: 50px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
             </div>
             <p style="color: #64748b; font-size: 0.9rem; margin: 0; line-height: 1.5;">El equipo se encuentra bloqueado y esperando a un usuario.</p>
           </div>
-          
-          <button class="btn" style="width: 100%; padding: 12px; background: #ffffff; color: #0d9488; border: 1px solid #0d9488; border-radius: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px; transition: all 0.2s;" @click="triggerRemoteUnlock">
+
+          <button class="btn" style="width: 100%; padding: 12px; background: #ffffff; color: #0d9488; border: 1px solid #0d9488; border-radius: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px; margin-bottom: 10px;" @click="triggerRemoteUnlock">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 9.9-1"></path></svg>
             DESBLOQUEAR (EMERGENCIA)
           </button>
+
+          <!-- Acciones remotas para PC libre -->
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+            <button class="btn" style="padding:10px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:8px;font-weight:700;font-size:.8rem;display:flex;align-items:center;justify-content:center;gap:6px" @click="requestRemoteCommand(selectedPC.nombreRed, 'shutdown')">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+              Apagar
+            </button>
+            <button class="btn" style="padding:10px;background:#fff7ed;color:#ea580c;border:1px solid #fed7aa;border-radius:8px;font-weight:700;font-size:.8rem;display:flex;align-items:center;justify-content:center;gap:6px" @click="requestRemoteCommand(selectedPC.nombreRed, 'restart')">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.67"/></svg>
+              Reiniciar
+            </button>
+          </div>
         </div>
 
         <div style="display: flex; gap: 10px; margin-top: 15px;">
@@ -360,10 +397,11 @@ onUnmounted(() => {
         <div style="background: #fef2f2; width: 60px; height: 60px; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 15px;">
           <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
         </div>
-        <h3 style="margin: 0 0 10px; color: rgb(17, 24, 39); font-weight: 700; font-size: 1.25rem;">Acción Protegida</h3>
-        <p style="color: #64748b; font-size: 0.9rem; margin-bottom: 20px;">Ingresa la contraseña de administrador para confirmar esta modificación en el mapa.</p>
+        <h3 style="margin: 0 0 8px; color: rgb(17, 24, 39); font-weight: 700; font-size: 1.1rem;">Acción Protegida</h3>
+        <p style="color: #64748b; font-size: 0.85rem; margin-bottom: 6px;">Confirma la siguiente acción:</p>
+        <p style="color: #111827; font-size: 0.9rem; font-weight: 700; margin-bottom: 20px; background: #f9fafb; padding: 8px 12px; border-radius: 8px; border: 1px solid #e5e7eb;">{{ passwordActionLabel }}</p>
         
-        <input type="password" v-model="passwordInput" placeholder="Contraseña..." @keyup.enter="submitPassword"
+        <input type="password" v-model="passwordInput" placeholder="Contraseña de administrador..." @keyup.enter="submitPassword"
           style="width: 100%; padding: 12px; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 1rem; margin-bottom: 20px; box-sizing: border-box; text-align: center; letter-spacing: 2px;">
         
         <div style="display: flex; gap: 10px;">

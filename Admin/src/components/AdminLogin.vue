@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import axios from 'axios'
+import { API_BASE_URL } from '../config'
 
 const emit = defineEmits(['login-success'])
 const username = ref('')
@@ -12,12 +13,15 @@ const login = async () => {
   error.value = ''
   loading.value = true
   try {
-    const res = await axios.post('https://bvefamurp.helifyferdigital.cloud/api/auth/admin-login', {
+    const res = await axios.post(`${API_BASE_URL}/api/auth/admin-login`, {
       username: username.value,
       password: password.value
     })
     localStorage.setItem('adminToken', res.data.token)
-    emit('login-success')
+    localStorage.setItem('adminRol', res.data.rol)
+    localStorage.setItem('adminNombre', res.data.nombreCompleto)
+    localStorage.setItem('adminLabId', res.data.laboratorioId ?? '')
+    emit('login-success', { rol: res.data.rol, nombreCompleto: res.data.nombreCompleto, laboratorioId: res.data.laboratorioId ?? null })
   } catch (err) {
     error.value = 'Credenciales inválidas.'
   } finally {

@@ -63,7 +63,7 @@ namespace ControlLaboratorio.Agent
 
             try
             {
-                var response = await _httpClient.GetFromJsonAsync<SessionStatusResponse>($"https://bvefamurp.helifyferdigital.cloud/api/auth/session-status/{_sesionId}");
+                var response = await _httpClient.GetFromJsonAsync<SessionStatusResponse>($"{AppConfig.ApiUrl}/session-status/{_sesionId}");
                 if (response != null)
                 {
                     if (response.IsFinished)
@@ -99,7 +99,7 @@ namespace ControlLaboratorio.Agent
             {
                 try
                 {
-                    await _httpClient.PostAsJsonAsync("https://bvefamurp.helifyferdigital.cloud/api/auth/logout", new { SesionId = _sesionId });
+                    await _httpClient.PostAsJsonAsync($"{AppConfig.ApiUrl}/logout", new { SesionId = _sesionId });
                 }
                 catch { }
             }
@@ -114,6 +114,19 @@ namespace ControlLaboratorio.Agent
             _countdownTimer?.Stop();
             _pollingTimer?.Stop();
             ForceLogout();
+        }
+
+        /// <summary>
+        /// Llamado desde el timer de comandos remotos en MainWindow cuando se recibe un comando LOCK.
+        /// Cierra la sesión sin llamar al API (el servidor ya la cerró) y muestra la pantalla de bloqueo.
+        /// </summary>
+        public void ForceClose()
+        {
+            _countdownTimer?.Stop();
+            _pollingTimer?.Stop();
+            _lockWindow.ClearFields();
+            _lockWindow.Show();
+            this.Close();
         }
     }
 
